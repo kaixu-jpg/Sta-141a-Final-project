@@ -1,0 +1,886 @@
+---
+title: "Predicting Wildfire Incidence in the United States"
+author: "Chengkai Xu"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+```{r, echo=FALSE, warning=FALSE}
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(slider)
+library(pROC)
+library(ranger)
+library(broom)
+library(gtsummary)
+library(gt)
+library(broom)
+library(xgboost)
+library(pROC)
+library(scales)
+library(PRROC)
+
+set.seed(141)
+
+wildfire <- read_csv("wildfires_sample_100k.csv") %>%
+  clean_names()
+```
+
+# Intro
+
+<br>
+
+This report analyzes a national wildfire dataset from the U.S. Forest Service that contains information on fire size, location, timing, and ignition characteristics across multiple years. The goal of the project is to understand large-scale wildfire patterns and develop a predictive model that estimates the likelihood of at least one notable wildfire occurring in a given area during a future month. To support this objective, individual wildfire records were aggregated into a grid-by-month dataset, allowing wildfire risk to be studied across both space and time.
+
+<br>
+
+# Data Preprocessing <br>
+
+We restricted the dataset to notable fires (≥300 acres) to align with project goals and focus on events with meaningful ecological and economic impact. Smaller fires are more frequent but less consequential for large-scale risk modeling, so excluding them reduces noise and improves interpretability.
+
+To analyze wildfire risk across space and time, we constructed a grid-by-month panel dataset. The study area was divided into 1° latitude–longitude spatial grids to create consistent geographic units that capture regional variation while remaining computationally manageable. Observations were aggregated monthly to reflect the strong seasonality of wildfire activity while maintaining stable units for modeling.
+
+We also created region indicators (West, Central, East_North, East_South, Non_Mainland) using coordinate-based rules to capture broad differences in climate, vegetation, and fire regimes across the United States. This allows the model to account for systematic spatial variation in wildfire behavior.
+
+The outcome variable was defined as whether at least one notable fire occurred in a given grid-month, reframing the problem from describing individual fires to modeling wildfire occurrence risk. Predictors include regional indicators, seasonal terms (month and cyclical transformations), and lagged fire activity variables to capture spatial differences, recurring seasonal patterns, and temporal dependence.
+
+Finally, grid-months with no recorded fires were coded as zero-fire observations to form a balanced panel dataset. This ensures consistent coverage across space and time and allows the model to learn from both fire and non-fire periods without bias. <br><br><br>
+
+```{r, echo=FALSE}
+# ---------------------------------------------------------
+# 0. Keep only notable fires: fire_size >= 300 acres
+# ---------------------------------------------------------
+wildfire_300 <- wildfire %>%
+  filter(fire_size >= 300)
+
+# ---------------------------------------------------------
+# 1. Create regional season tag using existing discovery_doy
+# ---------------------------------------------------------
+wildfire_300 <- wildfire_300 %>%
+  mutate(
+    region = case_when(
+      state %in% c("AK", "HI") ~ "Non_Mainland",
+      longitude < -125 | longitude > -66 | latitude < 24 | latitude > 50 ~ "Non_Mainland",
+      longitude <= -115 ~ "West",
+      longitude > -115 & longitude <= -100 ~ "Central",
+      longitude > -100 & latitude >= 35 ~ "East_North",
+      longitude > -100 & latitude < 35 ~ "East_South",
+      TRUE ~ "Other"
+    ),
+    region = factor(region)
+  )
+
+# Creating season tag
+wildfire_300 <- wildfire_300 %>%
+  mutate(
+    regional_season = case_when(
+      region == "West" & discovery_doy < 120 ~ "West_Early",
+      region == "West" & discovery_doy >= 120 & discovery_doy <= 270 ~ "West_Peak",
+      region == "West" & discovery_doy > 270 ~ "West_Late",
+
+      region == "Central" & discovery_doy < 100 ~ "Central_Early",
+      region == "Central" & discovery_doy >= 100 & discovery_doy <= 250 ~ "Central_Peak",
+      region == "Central" & discovery_doy > 250 ~ "Central_Late",
+
+      region == "East_North" & discovery_doy < 110 ~ "EastNorth_Early",
+      region == "East_North" & discovery_doy >= 110 & discovery_doy <= 240 ~ "EastNorth_Peak",
+      region == "East_North" & discovery_doy > 240 ~ "EastNorth_Late",
+
+      region == "East_South" & discovery_doy < 90 ~ "EastSouth_Early",
+      region == "East_South" & discovery_doy >= 90 & discovery_doy <= 220 ~ "EastSouth_Peak",
+      region == "East_South" & discovery_doy > 220 ~ "EastSouth_Late",
+
+      region == "Non_Mainland" & discovery_doy < 120 ~ "NonMainland_Early",
+      region == "Non_Mainland" & discovery_doy >= 120 & discovery_doy <= 270 ~ "NonMainland_Peak",
+      region == "Non_Mainland" & discovery_doy > 270 ~ "NonMainland_Late",
+
+      TRUE ~ "Other"
+    ),
+    regional_season = factor(regional_season)
+  )
+
+
+# ---------------------------------------------------------
+# 2. Construct space–time units (grid × month)
+# ---------------------------------------------------------
+
+# Convert discovery_date to proper Date if needed
+wildfire_300 <- wildfire_300 %>%
+  mutate(discovery_date = as.Date(discovery_date))
+
+# Create month variable
+wildfire_300 <- wildfire_300 %>%
+  mutate(month_date = floor_date(discovery_date, "month"))
+
+# Define grid size
+grid_size <- 1
+
+wildfire_300 <- wildfire_300 %>%
+  mutate(
+    grid_lon = floor(longitude / grid_size) * grid_size,
+    grid_lat = floor(latitude  / grid_size) * grid_size,
+    grid_id  = paste0("lon_", grid_lon, "_lat_", grid_lat)
+  )
+
+
+# ---------------------------------------------------------
+# 3. Create full grid × month panel dataset
+# ---------------------------------------------------------
+
+# All observed grids
+all_grids <- wildfire_300 %>%
+  distinct(grid_id, grid_lon, grid_lat)
+
+# All months in dataset
+all_months <- seq.Date(
+  from = min(wildfire_300$month_date, na.rm = TRUE),
+  to   = max(wildfire_300$month_date, na.rm = TRUE),
+  by   = "month"
+)
+
+# Full panel
+panel_df <- tidyr::crossing(
+  all_grids,
+  month_date = all_months
+)
+
+# Aggregate notable fires by grid × month
+fire_counts <- wildfire_300 %>%
+  group_by(grid_id, month_date) %>%
+  summarise(
+    fire_count = n(),
+    mean_fire_size = mean(fire_size),
+    max_fire_size = max(fire_size),
+    .groups = "drop"
+  )
+
+# Merge into panel
+panel_df <- panel_df %>%
+  left_join(fire_counts, by = c("grid_id", "month_date"))
+
+
+# ---------------------------------------------------------
+# 4. Define binary outcome
+# ---------------------------------------------------------
+
+panel_df <- panel_df %>%
+  mutate(
+    fire_count = replace_na(fire_count, 0),
+    mean_fire_size = replace_na(mean_fire_size, 0),
+    max_fire_size = replace_na(max_fire_size, 0),
+    y = if_else(fire_count > 0, 1, 0)
+  )
+
+
+# ---------------------------------------------------------
+# 5. Add predictors
+# ---------------------------------------------------------
+
+# Bring region + season info (from fire data)
+region_info <- wildfire_300 %>%
+  distinct(grid_id, region)
+
+panel_df <- panel_df %>%
+  left_join(region_info, by = "grid_id")
+
+# Time predictors
+panel_df <- panel_df %>%
+  mutate(
+    year = year(month_date),
+    month = month(month_date),
+    sin_month = sin(2*pi*month/12),
+    cos_month = cos(2*pi*month/12)
+  )
+
+# ---------------------------------------------------------
+# 6. Lagged predictors
+# ---------------------------------------------------------
+
+panel_df <- panel_df %>%
+  arrange(grid_id, month_date) %>%
+  group_by(grid_id) %>%
+  mutate(
+    lag1_fire = lag(y, 1, default = 0),
+    lag3_fire = lag(slider::slide_dbl(y, sum, .before = 2, .complete = FALSE), 1, default = 0)
+  ) %>%
+  ungroup()
+
+# ---------------------------------------------------------
+# 7. Handle missing values
+# ---------------------------------------------------------
+
+panel_df <- panel_df %>%
+  mutate(
+    lag1_fire = replace_na(lag1_fire, 0),
+    lag3_fire = replace_na(lag3_fire, 0),
+    region = factor(region)
+  )
+```
+
+# Exploratory Data Analysis <br>
+
+### Seasonal Patterns of Wildfires by Region <br>
+
+```{r, echo=FALSE, warning=FALSE}
+# ---------------------------------------------------------
+# Seasonality of notable fires by day-of-year across regions
+# ---------------------------------------------------------
+
+wildfire_300 %>%
+  filter(region %in% c("West", "Central", "East_North", "East_South")) %>%
+  count(region, discovery_doy) %>%
+  ggplot(aes(x = discovery_doy, y = n, color = region)) +
+  geom_smooth(se = FALSE, linewidth = 1.2, span = 0.2) +
+  scale_x_continuous(
+    breaks = c(1, 60, 120, 180, 240, 300, 365),
+    labels = c("Jan", "Mar", "May", "Jul", "Sep", "Nov", "Dec")
+  ) +
+  labs(
+    title = "Seasonality of Notable Wildfires Across Regions",
+    subtitle = "Smoothed daily fire counts show different wildfire seasons by region",
+    x = "Day of Year",
+    y = "Number of Notable Fires",
+    color = "Region"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title = element_text(face = "bold"),
+    legend.position = "top",
+    panel.grid.minor = element_blank()
+  )
+```
+
+<br>
+
+To examine regional wildfire seasonality, we plotted daily fire counts across the year by region. The West shows the strongest summer peak, with the Central region following a similar but weaker pattern, likely reflecting hotter, drier conditions and fuel buildup. In contrast, the East_North region shows more moderate and dispersed activity, while the East_South remains relatively stable year-round, consistent with more humid climates and greater human-driven ignitions. Overall, these patterns suggest wildfire timing is shaped by regional differences in climate, fuels, and ignition sources.<br><br>
+
+### Wildfire Incidence and Ignition Patterns Across Leading States <br>
+
+```{r, echo=FALSE}
+wildfire_300 %>%
+  count(state, sort = TRUE) %>%
+  slice_max(n, n = 10) %>%   # keep only top 10 states
+  ggplot(aes(x = reorder(state, n), y = n)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 10 States by Number of Notable Fires",
+    x = "State",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+
+# ---------------------------------------------------------
+# Compare wildfire top states vs forest-area top states
+# ---------------------------------------------------------
+
+# Your wildfire top 10
+fire_top10 <- c("TX","CA","ID","OK","AK","NM","FL","MT","AZ","OR")
+
+# Forest area totals (million acres, approximate USFS values)
+forest_area_df <- tibble(
+  state = c("AK","CA","OR","MT","ID","WA","CO","NM","AZ","MN"),
+  forest_mil_acres = c(129, 33, 30, 25, 21, 22, 24, 16, 19, 17)
+)
+
+# Plot forest-area ranking
+forest_area_df %>%
+  mutate(state = factor(state, levels = rev(state))) %>%
+  ggplot(aes(x = state, y = forest_mil_acres)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 10 U.S. States by Forest Area (Absolute)",
+    x = "State",
+    y = "Forest Area (Million Acres)"
+  ) +
+  theme_minimal()
+```
+
+<br>
+
+After examining the graph of the top states by notable wildfire counts alongside the graph of states with the largest forest area, we observed that the two rankings differ in meaningful ways. The forest-area data were not included in the wildfire dataset and were instead obtained separately from external U.S. Forest Service summaries for comparison. While several western states such as Alaska, California, Oregon, Montana, and Idaho appear on both lists, others—most notably Texas, Oklahoma, and Florida—rank among the highest in wildfire counts despite not being among the most forested states. This contrast motivated a closer investigation into ignition sources to better understand why some less-forested states still experience high wildfire activity.
+
+<br>
+
+```{r, echo=FALSE}
+# ---------------------------------------------------------
+# Cause composition (Top 10 states only, fixed order)
+# ---------------------------------------------------------
+
+top10_states <- c("TX","CA","ID","OK","AK","NM","FL","MT","AZ","OR")
+
+wildfire_300 %>%
+  filter(state %in% top10_states) %>%
+  mutate(
+    state = factor(state, levels = rev(top10_states)),
+    cause_group = case_when(
+      stat_cause_code == 1 ~ "Natural",
+      stat_cause_code == 13 ~ "Unknown",
+      stat_cause_code %in% c(2,3,4,5,6,7,8,9,10,11,12) ~ "Manmade",
+      TRUE ~ "Unknown"
+    ),
+    cause_group = factor(cause_group, levels = c("Natural", "Manmade", "Unknown"))
+  ) %>%
+  count(state, cause_group) %>%
+  group_by(state) %>%
+  mutate(
+    prop = n / sum(n),
+    pct_label = percent(prop, accuracy = 1)
+  ) %>%
+  ungroup() %>%
+  ggplot(aes(x = state, y = prop, fill = cause_group)) +
+  geom_col(width = 0.75, color = "white", linewidth = 0.3) +
+  geom_text(
+    aes(label = if_else(prop >= 0.05, pct_label, "")),
+    position = position_stack(vjust = 0.5),
+    size = 3.5,
+    color = "black"
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    expand = c(0, 0)
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Natural" = "#66c2a5",
+      "Manmade" = "#fc8d62",
+      "Unknown" = "#bdbdbd"
+    )
+  ) +
+  labs(
+    title = "Cause Composition of Notable Fires in Top 10 States",
+    subtitle = "Percent of notable fires classified as natural, manmade, or unknown",
+    x = "State",
+    y = "Percentage of Fires",
+    fill = "Cause Type"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11),
+    axis.title.y = element_text(face = "bold"),
+    axis.title.x = element_text(face = "bold"),
+    legend.position = "top",
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+The causation analysis reveals clear regional differences in ignition patterns. States with extensive forest land, particularly Alaska, strongly match expectations: Alaska, which has the largest forest area and a relatively small population, shows that most fires are lightning-caused and therefore primarily natural. In contrast, several high-wildfire states with less forest coverage—especially Texas, Oklahoma, and Florida—are dominated by human-caused fires, helping explain their high fire counts despite lower forest area. Overall, these findings suggest wildfire occurrence reflects both environmental conditions and human activity. However, because our main objective is to predict whether a fire occurs and given project time constraints, ignition cause is not included in the final model, and we instead focus on predictors more directly suited for forecasting.<br>
+
+### Investigating on the effect of status of fire from 3 month ago <br>
+
+```{r, echo=FALSE}
+# ---------------------------------------------------------
+# Previous 3 month fire occurrence by outcome
+# ---------------------------------------------------------
+plot_df <- panel_df %>%
+  mutate(
+    y = factor(y, levels = c(0, 1), labels = c("No Fire", "Fire"))
+  )
+
+plot_df %>%
+  mutate(lag1_fire = factor(lag1_fire, levels = c(0, 1), labels = c("No", "Yes"))) %>%
+  ggplot(aes(x = lag1_fire, fill = y)) +
+  geom_bar(position = "fill") +
+  labs(
+    title = "Previous-Month Fire Occurrence by Outcome Group",
+    x = "Fire in previous month",
+    y = "Proportion",
+    fill = "Outcome"
+  ) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_minimal()
+```
+
+<br>
+
+The table above presents a comparison of key predictors between grid-months with and without notable fires. Notable wildfire occurrence is relatively rare in the dataset, with only 1,303 grid-months experiencing at least one notable fire compared with 146,789 grid-months without fires. Among grid-months with fires, most events consist of a single notable fire (95%), while multiple-fire months are less common (4.6% with two fires and 0.7% with three). Temporal dependence is also evident: 4.0% of fire months were preceded by a fire in the previous month compared with only 0.9% of non-fire months. Similarly, recent fire history over the previous three months is more common among fire months (8% with at least one prior fire) than non-fire months (about 2%). Overall, these results indicate that notable wildfire occurrence is infrequent but exhibits meaningful temporal clustering across grid-months. <br><br>
+
+# Modeling<br>
+
+### Baseline model
+
+As a baseline model, we use logistic regression to predict whether at least one notable wildfire occurs in a given grid–month. Logistic regression is appropriate because the response variable is binary and the model provides a simple, interpretable benchmark. The model represents the log-odds of wildfire occurrence as a linear function of spatial variables (region and grid location), seasonal structure (sine and cosine month terms), a time trend (year), and lagged fire activity indicators. Formally, the model is written as
+
+$$
+\text{logit}\big(P(Y_{it}=1)\big)
+= \beta_0 
++ \beta_1 \text{Region}_{it}
++ \beta_2 \text{grid\_lat}_{it}
++ \beta_3 \text{grid\_lon}_{it}
++ \beta_4 \text{year}_{it}
++ \beta_5 \sin(\text{month}_{it})
++ \beta_6 \cos(\text{month}_{it})
++ \beta_7 \text{lag1\_fire}_{it}
++ \beta_8 \text{lag3\_fire}_{it}.
+$$ Here, $Y_{it}$ indicates whether at least one notable wildfire occurs in grid $i$ during month $t$. This formulation captures the main spatial, seasonal, and temporal drivers of wildfire risk while remaining transparent and easy to interpret, making it a strong benchmark for comparison.
+
+### Model of choice (XGBoost)
+
+The primary model of choice is gradient boosted trees implemented with XGBoost. XGBoost builds an ensemble of decision trees sequentially, where each tree improves upon the errors of the previous ones, allowing the model to capture complex nonlinear relationships and interactions among predictors. This flexibility is especially useful for wildfire prediction because wildfire risk depends on interacting spatial, seasonal, and temporal factors that are unlikely to follow simple linear patterns. Compared with logistic regression, XGBoost can automatically learn nonlinear thresholds and interactions, such as how seasonal effects vary by region or how recent fire activity interacts with time of year. These advantages make XGBoost well suited to the structured grid-by-month wildfire dataset and an appropriate choice for improving predictive performance while capturing the complexity of wildfire occurrence.
+
+# Validation
+
+<br>
+
+### Baseline
+
+<br>
+
+```{r, echo = FALSE}
+# make sure factors are factors
+baseline_df <- panel_df %>%
+  mutate(
+    y = factor(y, levels = c(0, 1)),
+    region = factor(region)
+  ) %>%
+  select(
+    y,
+    region,
+    grid_lat,
+    grid_lon,
+    year,
+    month,
+    sin_month,
+    cos_month,
+    lag1_fire,
+    lag3_fire
+  )
+
+# fit baseline model
+baseline_model <- glm(
+  y ~ region + grid_lat + grid_lon + year +
+      sin_month + cos_month 
+      + lag1_fire + lag3_fire,
+  data = baseline_df,
+  family = binomial()
+)
+
+```
+
+The baseline model is a logistic regression predicting whether at least one notable wildfire occurs in a given grid–month. It includes spatial predictors (region, latitude, longitude), seasonal structure through sine and cosine month terms, a time trend (year), and lagged wildfire activity indicators. Logistic regression provides a simple and interpretable benchmark for evaluating the performance of more flexible predictive models.
+
+As a result, the baseline logistic regression model shows that wildfire occurrence varies significantly across time and space. Seasonal patterns are strongly associated with wildfire risk, as both sine and cosine monthly terms are highly significant (p \< 0.001). Temporal dependence is also evident, with grid-months that experienced fires in the previous one or three months having approximately 80–90% higher odds of another fire. Spatially, latitude shows a modest but significant effect, while most regional indicators are not statistically significant after controlling for seasonality and lagged activity. Overall, the model provides a reasonable and interpretable benchmark for evaluating more flexible predictive models.
+
+<br>
+
+### XGBoost
+
+<br>
+
+```{r, echo=FALSE}
+# ---------------------------------------------------------
+# 1. Prepare dataset
+# ---------------------------------------------------------
+
+xgb_df <- panel_df %>%
+  mutate(
+    y = if_else(y == 1, 1, 0),
+    region = factor(region)
+  ) %>%
+  select(
+    y,
+    region,
+    grid_lat,
+    grid_lon,
+    year,
+    sin_month,
+    cos_month,
+    lag1_fire,
+    lag3_fire
+  )
+
+# ---------------------------------------------------------
+# 2. Create model matrix and DMatrix
+# ---------------------------------------------------------
+
+x_mat <- model.matrix(
+  y ~ region + grid_lat + grid_lon + year + sin_month + cos_month + lag1_fire + lag3_fire - 1,
+  data = xgb_df
+)
+
+y_vec <- xgb_df$y
+
+dtrain <- xgb.DMatrix(
+  data = x_mat,
+  label = y_vec
+)
+
+# ---------------------------------------------------------
+# 3. Fit XGBoost model
+# ---------------------------------------------------------
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = 6,
+  eta = 0.1,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 200,
+  verbose = 0
+)
+
+# ---------------------------------------------------------
+# 4. Predicted probabilities
+# ---------------------------------------------------------
+
+xgb_df$xgb_prob <- predict(xgb_model, newdata = dtrain)
+
+
+
+# ---------------------------------------------------------
+# 6. Variable importance
+# ---------------------------------------------------------
+
+importance_matrix <- xgb.importance(
+  model = xgb_model,
+  feature_names = colnames(x_mat)
+)
+```
+
+The most important predictors are grid longitude, year, and grid latitude, which have the largest gain values. This suggests that spatial location and long-term temporal trend are the strongest contributors to wildfire prediction in the boosted model. Seasonal effects are also important, as both sin_month and cos_month appear among the top five variables, confirming that wildfire risk follows a strong cyclical pattern over the year. By contrast, the lagged fire variables and region indicators contribute less, although they still provide some predictive value. Overall, the XGBoost results suggest that wildfire occurrence in this dataset is driven primarily by broad spatial patterns, time trend, and seasonality, with recent fire history playing a smaller but still meaningful role.
+
+<br><br>
+
+## Validation
+
+<br>
+
+To evaluate predictive performance, we used a time-based validation strategy by splitting the dataset into training and testing periods. Models were trained using earlier years of data and evaluated on later years to reflect realistic forecasting conditions. Predictive performance was assessed using the area under the receiver operating characteristic curve (AUC), which measures how well each model distinguishes between fire and non-fire grid-months.
+
+```{r, echo=FALSE}
+validation_df <- panel_df %>%
+  mutate(
+    y = as.numeric(y),
+    region = factor(region)
+  ) %>%
+  select(
+    y,
+    region,
+    grid_lat,
+    grid_lon,
+    year,
+    sin_month,
+    cos_month,
+    lag1_fire,
+    lag3_fire
+  ) %>%
+  filter(
+    !is.na(y),
+    !is.na(year),
+    !is.na(grid_lat),
+    !is.na(grid_lon),
+    !is.na(sin_month),
+    !is.na(cos_month),
+    !is.na(lag1_fire),
+    !is.na(lag3_fire),
+    !is.na(region)
+  )
+
+# Keep region levels fixed across train/test
+validation_df <- validation_df %>%
+  mutate(region = factor(region, levels = levels(region)))
+
+#sort(unique(validation_df$year))
+
+# ---------------------------------------------------------
+# 2. Time-based split
+#    Use the last 3 years as the test period
+# ---------------------------------------------------------
+
+all_years <- sort(unique(validation_df$year))
+test_years <- tail(all_years, 3)
+
+train_df <- validation_df %>% filter(!(year %in% test_years))
+test_df  <- validation_df %>% filter(year %in% test_years)
+
+# Make sure factor levels stay aligned
+train_df <- train_df %>%
+  mutate(region = factor(region, levels = levels(validation_df$region)))
+
+test_df <- test_df %>%
+  mutate(region = factor(region, levels = levels(validation_df$region)))
+
+# ---------------------------------------------------------
+# 3. Baseline logistic regression
+# ---------------------------------------------------------
+
+baseline_model_val <- glm(
+  y ~ region + grid_lat + grid_lon + year +
+      sin_month + cos_month + lag1_fire + lag3_fire,
+  data = train_df,
+  family = binomial()
+)
+
+test_df$baseline_prob <- predict(
+  baseline_model_val,
+  newdata = test_df,
+  type = "response"
+)
+
+# ---------------------------------------------------------
+# 4. XGBoost
+# ---------------------------------------------------------
+
+x_train <- model.matrix(
+  y ~ region + grid_lat + grid_lon + year + sin_month + cos_month + lag1_fire + lag3_fire - 1,
+  data = train_df
+)
+
+x_test <- model.matrix(
+  y ~ region + grid_lat + grid_lon + year + sin_month + cos_month + lag1_fire + lag3_fire - 1,
+  data = test_df
+)
+
+y_train <- train_df$y
+
+dtrain <- xgb.DMatrix(data = x_train, label = y_train)
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = 6,
+  eta = 0.1,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+xgb_model_val <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 200,
+  verbose = 0
+)
+
+test_df$xgb_prob <- predict(xgb_model_val, newdata = x_test)
+
+# ---------------------------------------------------------
+# 5. Compare AUC
+# ---------------------------------------------------------
+
+roc_baseline <- roc(test_df$y, test_df$baseline_prob)
+roc_xgb <- roc(test_df$y, test_df$xgb_prob)
+
+auc_baseline <- as.numeric(auc(roc_baseline))
+auc_xgb <- as.numeric(auc(roc_xgb))
+
+comparison_tbl <- tibble(
+  Model = c("Baseline Logistic Regression", "XGBoost"),
+  AUC = c(auc_baseline, auc_xgb)
+)
+```
+
+```{r, echo=FALSE}
+# ---------------------------------------------------------
+# 6. ROC Curve Plot
+# ---------------------------------------------------------
+
+plot(roc_baseline, col = "blue", main = "ROC Curves on Test Period")
+plot(roc_xgb, col = "red", add = TRUE)
+legend(
+  "bottomright",
+  legend = c("Baseline Logistic Regression", "XGBoost"),
+  col = c("blue", "red"),
+  lwd = 2
+)
+```
+<br>
+
+The ROC curves indicate that the XGBoost model outperforms the baseline logistic regression in predicting wildfire occurrence during the test period. Across most thresholds, the XGBoost curve lies above the logistic regression curve, showing higher sensitivity for the same level of specificity and therefore stronger overall discrimination between fire and non-fire grid-months. This improvement likely occurs because XGBoost can capture nonlinear relationships and complex interactions among spatial location, seasonality, and lagged fire activity that logistic regression cannot fully represent with a linear structure. In particular, wildfire risk depends on joint effects of geography and seasonal conditions, which are naturally better modeled by tree-based boosting methods. Additionally, XGBoost is more flexible in handling imbalanced outcomes and heterogeneous patterns across regions, making it well suited for wildfire prediction where occurrence is relatively rare and driven by multiple interacting factors.
+
+
+### Spatial Validation
+
+```{r, echo=FALSE}
+
+validation_df <- panel_df %>%
+  mutate(
+    y_num = if_else(y == 1, 1, 0),
+    y_fac = factor(y, levels = c(0, 1)),
+    region = factor(region)
+  ) %>%
+  select(
+    grid_id,
+    y_num, y_fac,
+    region,
+    grid_lat,
+    grid_lon,
+    year,
+    month,
+    sin_month,
+    cos_month,
+    lag1_fire,
+    lag3_fire
+  ) %>%
+  filter(
+    !is.na(grid_id),
+    !is.na(y_num),
+    !is.na(region),
+    !is.na(grid_lat),
+    !is.na(grid_lon),
+    !is.na(year),
+    !is.na(sin_month),
+    !is.na(cos_month),
+    !is.na(lag1_fire),
+    !is.na(lag3_fire)
+  )
+
+# ---------------------------------------------------------
+# 2. Spatial split by grid_id
+#    Hold out 20% of grids for testing
+# ---------------------------------------------------------
+
+all_grids <- unique(validation_df$grid_id)
+test_grids <- sample(all_grids, size = round(0.20 * length(all_grids)))
+
+train_df <- validation_df %>%
+  filter(!(grid_id %in% test_grids)) %>%
+  mutate(region = factor(region, levels = levels(validation_df$region)))
+
+test_df <- validation_df %>%
+  filter(grid_id %in% test_grids) %>%
+  mutate(region = factor(region, levels = levels(validation_df$region)))
+
+
+# ---------------------------------------------------------
+# 3. Baseline logistic regression
+# ---------------------------------------------------------
+
+baseline_spatial <- glm(
+  y_fac ~ region + grid_lat + grid_lon + year +
+    sin_month + cos_month + lag1_fire + lag3_fire,
+  data = train_df,
+  family = binomial()
+)
+
+test_df$baseline_prob <- predict(
+  baseline_spatial,
+  newdata = test_df,
+  type = "response"
+)
+
+# ---------------------------------------------------------
+# 4. XGBoost
+# ---------------------------------------------------------
+
+x_train <- model.matrix(
+  y_num ~ region + grid_lat + grid_lon + year +
+    sin_month + cos_month + lag1_fire + lag3_fire - 1,
+  data = train_df
+)
+
+x_test <- model.matrix(
+  y_num ~ region + grid_lat + grid_lon + year +
+    sin_month + cos_month + lag1_fire + lag3_fire - 1,
+  data = test_df
+)
+
+y_train <- train_df$y_num
+
+dtrain <- xgb.DMatrix(
+  data = x_train,
+  label = y_train
+)
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = 6,
+  eta = 0.1,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+xgb_spatial <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 200,
+  verbose = 0
+)
+
+test_df$xgb_prob <- predict(
+  xgb_spatial,
+  newdata = x_test
+)
+
+# ---------------------------------------------------------
+# 5. ROC-AUC
+# ---------------------------------------------------------
+
+roc_baseline_spatial <- roc(test_df$y_num, test_df$baseline_prob)
+roc_xgb_spatial <- roc(test_df$y_num, test_df$xgb_prob)
+
+auc_baseline_spatial <- as.numeric(auc(roc_baseline_spatial))
+auc_xgb_spatial <- as.numeric(auc(roc_xgb_spatial))
+
+# ---------------------------------------------------------
+# 6. PR-AUC
+# ---------------------------------------------------------
+
+pr_baseline_spatial <- pr.curve(
+  scores.class0 = test_df$baseline_prob[test_df$y_num == 1],
+  scores.class1 = test_df$baseline_prob[test_df$y_num == 0],
+  curve = TRUE
+)
+
+pr_xgb_spatial <- pr.curve(
+  scores.class0 = test_df$xgb_prob[test_df$y_num == 1],
+  scores.class1 = test_df$xgb_prob[test_df$y_num == 0],
+  curve = TRUE
+)
+
+prauc_baseline_spatial <- pr_baseline_spatial$auc.integral
+prauc_xgb_spatial <- pr_xgb_spatial$auc.integral
+
+# ---------------------------------------------------------
+# 7. Comparison table
+# ---------------------------------------------------------
+
+spatial_comparison_tbl <- tibble(
+  Model = c("Baseline Logistic Regression", "XGBoost"),
+  ROC_AUC = c(auc_baseline_spatial, auc_xgb_spatial),
+  PR_AUC = c(prauc_baseline_spatial, prauc_xgb_spatial)
+)
+
+
+plot(roc_baseline_spatial, col = "blue", main = "Spatial Validation ROC Curves")
+plot(roc_xgb_spatial, col = "red", add = TRUE)
+legend(
+  "bottomright",
+  legend = c("Baseline Logistic Regression", "XGBoost"),
+  col = c("blue", "red"),
+  lwd = 2
+)
+```
+
+<br>
+We conducted spatial validation by holding out a subset of grid cells to test geographic generalizability. Compared with the time-based ROC curves, both models perform similarly or slightly better, suggesting that spatial and seasonal predictors transfer well across locations. However, XGBoost still clearly outperforms logistic regression, with a steeper ROC curve and consistently higher sensitivity across thresholds. Overall, the results indicate strong spatial structure in wildfire risk and show that XGBoost captures these patterns more effectively in unseen regions.
+<br>
+
+## Final Summary 
+
+<br>
+
+The exploratory analysis shows that wildfire occurrence varies strongly across regions and seasons, with higher activity concentrated in certain geographic areas and during peak fire months. Wildfires also display temporal persistence, with recent fire activity associated with increased short-term risk. These findings highlight the importance of spatial, seasonal, and lagged predictors for modeling wildfire occurrence.
+
+The baseline logistic regression captures these broad patterns and provides an interpretable benchmark. However, validation results show that the XGBoost model consistently performs better, achieving higher discrimination under both time-based and spatial validation. In particular, spatial holdout testing demonstrates that XGBoost generalizes more effectively to unseen regions, likely because it captures nonlinear relationships and complex spatial patterns more flexibly. Overall, the results suggest that wildfire risk is primarily driven by geography, seasonality, and recent fire history, and that boosted models provide a strong framework for practical wildfire prediction.
